@@ -22,16 +22,18 @@
 // 20 bars) over the bars this run actually received, so it starts cold
 // and never peeks at the future:
 //   - Breakout runner: on a close above the highest close of the prior
-//     20 bars, buy a $200 runner. Add up to 3 x $150 when the close
-//     breaks below the lowest close of the prior 10 bars (dip adds, at
-//     least 3 bars apart). Sell one third of the position at average
-//     entry +50 / +90 bps, sell everything on a trailing stop 60 bps
-//     below the peak close since entry, or at average entry -90 bps.
-//   - Breakout pacer (only when flat): buy $100 on a close above the
-//     highest close of the prior 5 bars; sell everything when the close
-//     falls below the lowest close of the prior 5 bars, or at entry
-//     +15 / -12 bps. The pacer exists to keep trade count above the
-//     20-trade guardrail on quiet windows.
+//     20 bars by 8+ bps, buy a $200 runner. Add up to 2 x $150 when the
+//     close breaks below the lowest close of the prior 10 bars (dip adds,
+//     at least 3 bars apart). Sell one third of the position at average
+//     entry +40 / +70 bps and the rest at +100 bps, sell everything on a
+//     trailing stop 30 bps below the peak close since entry, at average
+//     entry -90 bps, or after 45 bars held — a runner that never pays is
+//     sold outright so it cannot block the pacer.
+//   - Breakout pacer (only when flat): buy $100 on a 3-bar dip of 2+ bps
+//     confirmed by a non-falling last bar; sell everything on a 3-bar
+//     rise of 1+ bps, or at entry +25 / -20 bps.
+//     The pacer exists to keep trade count above the 20-trade guardrail on
+//     quiet windows.
 // All threshold comparisons are exact cross-multiplied BigInt
 // comparisons, so no rounding ever flips a threshold. A partial sell
 // whose value would fall under the $100 minimum sells the whole
@@ -62,15 +64,19 @@ const BUY_FRAC_DEN = 4n;
 // Breakout runner parameters (bps).
 const DON_HIGH_N = 20;
 const DON_LOW_N = 10;
-const ADD_MAX = 3;
+const DON_MARGIN = 8; // breakout must clear the 20-bar high by 8+ bps
+const ADD_MAX = 2;
 const ADD_COOLDOWN = 3;
-const RUN_TP = [50, 90];
-const RUN_TRAIL = 60;
+const RUN_TP = [40, 70, 100];
+const RUN_TRAIL = 30;
 const RUN_SL = 90;
+const RUN_MAX_HOLD = 45; // bars; a runner that never pays is sold, unblocking the pacer
 // Pacer parameters (bps).
-const PACE_N = 5;
-const PACE_TP = 15;
-const PACE_SL = 12;
+const PACE_N = 3;
+const PACE_DIP = 2;
+const PACE_UP = 1;
+const PACE_TP = 25;
+const PACE_SL = 20;
 
 // ---------------------------------------------------------------- dev data
 
@@ -244,6 +250,7 @@ interface BotState {
   raceMode: boolean;
   devSchedule: DevAction[];
   firstCloseMs: number;
+  curSeq: number; // seq of the batch currently being processed
   hist: bigint[]; // closes received this run, in arrival order
   posQty: bigint;
   posCost: bigint; // sum of qty * fill price over the open position's buys
@@ -251,6 +258,7 @@ interface BotState {
   tpRungs: number; // TP-ladder rungs already sold in the open position
   posMode: PosMode;
   peakClose: bigint; // highest close since the runner position opened
+  posOpenedSeq: number; // batch seq when the open position's first buy filled
   lastBuyBar: number; // decision bar of the last filled buy
   nextId: number;
   pendingBuys: Map<string, PosMode>;
@@ -280,6 +288,30 @@ function minPrior(s: BotState, n: number): bigint | null {
     if (s.hist[i] < m) m = s.hist[i];
   }
   return m;
+}
+
+/** True when the n-bar return ending at the latest close is below -x bps. */
+function retBelow(s: BotState, n: number, xBps: number): boolean {
+  const len = s.hist.length;
+  if (len <= n) return false;
+  const now = s.hist[len - 1];
+  const then = s.hist[len - 1 - n];
+  return now * BPS < then * (BPS - BigInt(xBps));
+}
+
+/** True when the n-bar return ending at the latest close is above +x bps. */
+function retAbove(s: BotState, n: number, xBps: number): boolean {
+  const len = s.hist.length;
+  if (len <= n) return false;
+  const now = s.hist[len - 1];
+  const then = s.hist[len - 1 - n];
+  return now * BPS > then * (BPS + BigInt(xBps));
+}
+
+/** True when the latest close is at least the previous close (bounce). */
+function lastBarUp(s: BotState): boolean {
+  const len = s.hist.length;
+  return len >= 2 && s.hist[len - 1] >= s.hist[len - 2];
 }
 
 /** Price at least avg * (1 + x bps)? */
@@ -312,6 +344,7 @@ function applyFills(s: BotState, batch: Batch): void {
         s.tpRungs = 0;
         s.posCost = 0n;
         s.peakClose = 0n;
+        s.posOpenedSeq = s.curSeq;
       }
       s.posQty += qty;
       s.posCost += qty * price;
@@ -345,6 +378,7 @@ const S: BotState = {
   raceMode: false,
   devSchedule: [],
   firstCloseMs: 0,
+  curSeq: 0,
   hist: [],
   posQty: 0n,
   posCost: 0n,
@@ -352,6 +386,7 @@ const S: BotState = {
   tpRungs: 0,
   posMode: null,
   peakClose: 0n,
+  posOpenedSeq: 0,
   lastBuyBar: -999,
   nextId: 1,
   pendingBuys: new Map<string, PosMode>(),
@@ -365,6 +400,7 @@ await runBars({
 
   onBatch(state: BarsState, batch: Batch) {
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    S.curSeq = batch.seq;
     applyFills(S, batch);
     if (bar === undefined) return [];
     const close = BigInt(bar.c);
@@ -412,13 +448,13 @@ await runBars({
         // Track the peak close since entry for the trailing stop.
         if (S.peakClose === 0n || px > S.peakClose) S.peakClose = px;
         if (S.posLegs <= 0) return [];
-        // TP ladder: sell one third at +50, another third at +90 bps.
-        // A share worth under the $100 minimum cannot fill unless it
-        // empties the position, so sell everything instead of stranding
-        // a sub-$100 stub the ladder could never exit.
+        // TP ladder: sell one third at +50, another third at +90 bps, and
+        // the remainder at +120 bps. A share worth under the $100 minimum
+        // cannot fill unless it empties the position, so sell everything
+        // instead of stranding a sub-$100 stub the ladder could never exit.
         for (let i = 0; i < RUN_TP.length; i++) {
           if (S.tpRungs === i && atLeast(px, avg, RUN_TP[i])) {
-            let qty = heldQty / 3n;
+            let qty = i === RUN_TP.length - 1 ? heldQty : heldQty / 3n;
             if (qty <= 0n) return [];
             if (qty < heldQty && valueAt(qty, px) < MIN_NOTIONAL) qty = heldQty;
             S.tpRungs += 1;
@@ -439,7 +475,14 @@ await runBars({
             { side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIP_BPS, client_id: newClientId(S, 's') },
           ];
         }
-        // Dip adds: close below the 10-bar low, at most 3, 3+ bars apart.
+        // Max hold: a runner that never paid is sold outright, so a
+        // dead position cannot block the pacer for the rest of the race.
+        if (seq - S.posOpenedSeq >= RUN_MAX_HOLD) {
+          return [
+            { side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIP_BPS, client_id: newClientId(S, 's') },
+          ];
+        }
+        // Dip adds: close below the 10-bar low, at most 2, 3+ bars apart.
         const low10 = minPrior(S, DON_LOW_N);
         if (
           S.posLegs <= ADD_MAX &&
@@ -456,13 +499,8 @@ await runBars({
         }
         return [];
       }
-      // Pacer position: sell everything on a 5-bar low break, or at +15 / -12 bps.
-      const low5 = minPrior(S, PACE_N);
-      if (
-        (low5 !== null && px < low5) ||
-        atLeast(px, avg, PACE_TP) ||
-        atMost(px, avg, PACE_SL)
-      ) {
+      // Pacer position: sell everything on a 3-bar rise, or at +20 / -15 bps.
+      if (retAbove(S, PACE_N, PACE_UP) || atLeast(px, avg, PACE_TP) || atMost(px, avg, PACE_SL)) {
         return [
           { side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIP_BPS, client_id: newClientId(S, 's') },
         ];
@@ -470,9 +508,11 @@ await runBars({
       return [];
     }
 
-    // Flat: entries, breakout runner first.
+    // Flat: entries, breakout runner first. The breakout must clear the
+    // 20-bar high by 8+ bps, so flat-regime micro-highs do not open a
+    // runner that would then sit and block the pacer.
     const high20 = maxPrior(S, DON_HIGH_N);
-    if (high20 !== null && px > high20 && cash >= MIN_NOTIONAL) {
+    if (high20 !== null && px > high20 && atLeast(px, high20, DON_MARGIN) && cash >= MIN_NOTIONAL) {
       const notional = cash >= RUNNER_NOTIONAL ? RUNNER_NOTIONAL : cash;
       const id = newClientId(S, 's');
       S.pendingBuys.set(id, 'run');
@@ -480,9 +520,9 @@ await runBars({
         { side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIP_BPS, client_id: id },
       ];
     }
-    // Pacer: $100 on a 5-bar high breakout.
-    const high5 = maxPrior(S, PACE_N);
-    if (high5 !== null && px > high5 && cash >= MIN_NOTIONAL) {
+    // Pacer: $100 on a 3-bar dip of 2+ bps, confirmed by a non-falling
+    // last bar (bounce) — fewer, better cycles than an unfiltered dip.
+    if (retBelow(S, PACE_N, PACE_DIP) && lastBarUp(S) && cash >= MIN_NOTIONAL) {
       const notional = cash >= PACE_NOTIONAL ? PACE_NOTIONAL : cash;
       const id = newClientId(S, 'p');
       S.pendingBuys.set(id, 'pace');
